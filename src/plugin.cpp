@@ -35,6 +35,7 @@
 #include "radio_volume_hook.hpp"
 #include "radio_objects.hpp"
 #include "game_audio.hpp"
+#include "linux_bridge.hpp"
 #include "ds_pad.hpp"
 #include "spotify_capture.hpp"
 #include "youtube.hpp"
@@ -1890,6 +1891,104 @@ constexpr uint32_t kRadioOffHash = 0x077E9145u;   // joaat("OFF"), per VISE RE d
 
 bool same(const vise::NativeHandle& a, const vise::NativeHandle& b) { return a.lo == b.lo && a.hi == b.hi; }
 
+// ---- the game's own news on Custom ----
+// The game mixes news bulletins into what its stations play between songs. Custom is set to songs only, so it never gets
+// one. When the Linux bridge asks, with your song faded out just before its end, songs-only is lifted and Custom's schedule
+// is run through quickly, with the car's radio silent, until a bulletin comes up. Its recording isn't in the catalog, so
+// game_audio leaves its sound as it is.
+constexpr uint32_t kKnownItems[] = {   // sorted: the adverts and talk of 40 to 120 s, which are not news
+#include "known_items.inc"
+};
+constexpr float kNewsMin = 40.f, kNewsMax = 120.f, kSongMin = 100.f;   // seconds
+
+// True while it has Custom's schedule in hand (the caller must leave songs-only alone).
+bool news_tick(const vise::game::NativeInvoker& inv, double dt)
+{
+    static uint32_t s_item = 0, s_last = 0;
+    static double s_time = 0.0, s_wait = 0.0, s_heard = 0.0, s_unheard = 0.0;
+    static int s_skips = 0;
+    const uint32_t state = fm::g_news_state.load();
+    const bool wish = fm::g_news_wish.load() != 0;
+    const auto songs_only = [&](bool on) { inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, fm::kCustomHash, on); };
+    const auto item = [&] { return inv.call<uint32_t>(N::AUDIO::GET_CURRENT_TRACK_SOUND_NAME, fm::kCustomHash); };
+    const auto length = [&] { return inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash); };
+    const auto skip = [&] {
+        const float left = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, fm::kCustomHash);
+        if (left > 0.f && left < 2000.f) {
+            inv.call<bool>(N::AUDIO::_SKIP_RADIO_STATION_FORWARD, fm::kCustomHash, left + 0.2f);
+            fm::game_audio_song_sent();
+        }
+        s_wait = 0.12;
+        s_heard = s_unheard = 0.0;
+        ++s_skips;
+    };
+    const auto finish = [&](uint32_t result, const char* what) {
+        logf("news: %s (%d items passed, %.1f s)", what, s_skips, s_time);
+        songs_only(true);
+        s_skips = 0;
+        s_time = s_heard = s_unheard = 0.0;      // s_wait goes on: the last jump may not have landed yet
+        fm::g_news_state = result;
+    };
+    s_time += dt;
+    s_wait -= dt;
+    // So quickly, one item may be recognized when the next is already on its way: none of them is heard until this is over.
+    if (state != fm::kNewsIdle && state != fm::kNewsOnAir) fm::game_audio_song_sent();
+    switch (state) {
+    case fm::kNewsIdle:
+        if (!wish) return false;
+        s_time = s_wait = 0.0;
+        s_skips = 0;
+        s_last = item();
+        if (!g_custom_live) { finish(fm::kNewsNone, "Custom isn't on in your car"); return true; }
+        songs_only(false);
+        fm::g_news_state = fm::kNewsSearching;
+        return true;
+    case fm::kNewsSearching: {
+        if (!wish || !g_custom_live) { finish(fm::kNewsNone, "search dropped"); return true; }
+        const uint32_t h = item();
+        if (h && h != s_last) {
+            s_last = h;
+            s_wait = 0.0;
+            const float len = length();
+            if (len >= kNewsMin && len <= kNewsMax && !std::binary_search(std::begin(kKnownItems), std::end(kKnownItems), h)) {
+                logf("news: bulletin %08x, %.1f s, after %d items and %.1f s", h, len, s_skips, s_time);
+                s_item = h;
+                s_time = 0.0;
+                songs_only(true);      // what follows it: a song
+                fm::g_news_state = fm::kNewsOnAir;
+                fm::game_audio_let_through();
+                return true;
+            }
+        }
+        if (s_time > 1.5) finish(fm::kNewsNone, "none came up");
+        else if (s_wait <= 0.0) skip();
+        return true;
+    }
+    case fm::kNewsOnAir: {
+        const uint32_t h = item();
+        if (!g_custom_here) finish(fm::kNewsDone, "you left the station");
+        else if (h && h != s_item) finish(fm::kNewsDone, "the bulletin is over");
+        return true;
+    }
+    default:   // done, or none: get Custom to a song, then wait until the bridge takes its wish back
+        // The length the game gives can still be the last item's, and a line of the station's DJ, which is silenced, would
+        // leave your music unheard until it ends. So it is only over when a song really plays your music.
+        if (g_custom_live && s_time < 4.0 && s_heard < 0.2) {
+            if (s_wait > 0.0) return true;
+            const bool song = length() >= kSongMin;
+            if (song && fm::game_audio_custom_heard(60)) s_heard += dt;
+            else { s_heard = 0.0; s_unheard += dt; }
+            if (!song || s_unheard > 0.7) skip();
+            return true;
+        }
+        if (!wish) {
+            logf("news: back to the songs after %.1f s", s_time);
+            fm::g_news_state = fm::kNewsIdle;
+        }
+        return true;
+    }
+}
+
 // Custom plays your music in place of a hidden song of the game's. When that song ends, the game leaves 0.3 to 0.8 s
 // without any sound before the next one: a hole in the middle of your music. So it never ends: it is taken back, which
 // costs about 0.1 s, in a moment when your music is quiet (between two of your songs, most of the time).
@@ -1903,6 +2002,7 @@ void hold_hidden_song(const vise::game::NativeInvoker& inv, double dt)
     const float left = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, fm::kCustomHash);
     const float done = len - left;
     if (len < 60.f || left <= 0.f || done < 30.f) return;
+    if (left > 4.f && fm::spotify_state().speaking) return;   // his pauses between words are not a quiet moment
     // The closer the end, the less quiet the moment has to be.
     if (left > 4.f && fm::game_feed_ahead() > (left > 60.f ? 0.02f : left > 30.f ? 0.15f : left > 12.f ? 0.35f : 0.5f)) return;
     inv.call<bool>(N::AUDIO::_SKIP_RADIO_STATION_FORWARD, fm::kCustomHash, kBackTo - done);
@@ -2934,9 +3034,10 @@ void VISE_CALL on_tick(void*, double dt)
         for (size_t i = 0; i < n; ++i) lens[i] = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::game_audio_station_hash(i));
         fm::game_audio_set_lengths(inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash), lens, n);
         g_engine.set_game_feed(true);
-        hold_hidden_song(inv, dt);
+        const bool news = news_tick(inv, dt);
+        if (!news) hold_hidden_song(inv, dt);
         // Custom: songs only, no DJ or ads (the copied station has its own). Repeated in case the game resets it.
-        if ((g_music_only_timer -= dt) <= 0.0) {
+        if (!news && (g_music_only_timer -= dt) <= 0.0) {
             g_music_only_timer = 5.0;
             inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, fm::kCustomHash, true);
             static bool s_logged = false;
@@ -3003,8 +3104,16 @@ void VISE_CALL on_tick(void*, double dt)
         g_engine.set_playing(active);
     }
 
-    // Keep the car's own radio silent while Custom plays (hotkey mode).
-    const bool want_mute = !g_game_sound && !g_cfg.radio_off_mode && g_cfg.mute_game_radio && selected && in_vehicle;
+    // Keep the car's own radio silent while Custom plays (hotkey mode), and while the news is looked for: a bit of each
+    // item passed by would be heard.
+    // It stays silent a little longer, for what the game had read before.
+    static double s_news_quiet = 0.0;
+    const uint32_t news_state = fm::g_news_state.load();
+    if (news_state == fm::kNewsOnAir) s_news_quiet = 0.0;
+    else if (news_state != fm::kNewsIdle) s_news_quiet = 0.2;
+    else if (s_news_quiet > 0.0) s_news_quiet -= dt;
+    const bool want_mute = (g_custom_live && s_news_quiet > 0.0) ||
+                           (!g_game_sound && !g_cfg.radio_off_mode && g_cfg.mute_game_radio && selected && in_vehicle);
     if (g_muted_veh.valid() && (!want_mute || !same(g_muted_veh, veh))) {
         set_vehicle_radio_volume(inv, g_muted_veh, 1.0f);
         g_muted_veh = {};
