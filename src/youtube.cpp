@@ -1,7 +1,7 @@
 // youtube.cpp  --  YouTube / YouTube Music playlists for the Custom station (see youtube.hpp).
 #include "youtube.hpp"
 #include "json_lite.hpp"
-#include "plex.hpp"
+#include "server_music.hpp"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -185,10 +185,29 @@ bool run(const std::wstring& cmd, std::string& out, DWORD timeout_ms, DWORD* cod
     return true;
 }
 
+// YouTube's titles in the language of Windows: without it YouTube answers in English and shows a translated
+// title where the uploader gave one, so German videos came with English titles (issue #81).
+std::wstring youtube_lang_arg()
+{
+    static const std::wstring arg = [] {
+        wchar_t name[LOCALE_NAME_MAX_LENGTH] = {};
+        if (!LCIDToLocaleName(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), name, LOCALE_NAME_MAX_LENGTH, 0))
+            return std::wstring();
+        std::wstring tag = name;   // "de-DE", "zh-TW", ...
+        std::wstring lang = tag.substr(0, tag.find(L'-'));
+        if (lang == L"zh") lang = (tag == L"zh-TW" || tag == L"zh-HK" || tag == L"zh-MO") ? L"zh-Hant" : L"zh-Hans";
+        if (lang.empty() || lang == L"en" || lang.size() > 8 ||
+            lang.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzHantHans-") != std::wstring::npos)
+            return std::wstring();   // English is YouTube's default anyway
+        return L" --extractor-args " + q(L"youtube:lang=" + lang);
+    }();
+    return arg;
+}
+
 std::wstring ytdlp_cmd(const std::wstring& args)
 {
     return q(g_tools + L"\\yt-dlp.exe") + L" --no-config --no-warnings --js-runtimes " +
-           q(L"deno:" + g_tools + L"\\deno.exe") + L" --ffmpeg-location " + q(g_tools) + L" " + args;
+           q(L"deno:" + g_tools + L"\\deno.exe") + L" --ffmpeg-location " + q(g_tools) + youtube_lang_arg() + L" " + args;
 }
 
 // ---- downloads ------------------------------------------------------------------------------
@@ -504,7 +523,7 @@ std::string next_preload()
             gen = g_pre.gen;
         }
         std::wstring have;
-        bool skip = id.empty() || plex_track(id);
+        bool skip = id.empty() || server_songs(id);
         {
             std::lock_guard<std::mutex> lk(g_mu);
             skip = skip || g_pre.failed.count(id);
@@ -681,10 +700,10 @@ void yt_set_preload(int mode,int songs,int mb)
 
 void yt_preload(const std::string& source,const std::vector<std::string>& all)
 {
-    std::vector<std::string> upcoming;   // YouTube songs only: Plex keeps its own cache
+    std::vector<std::string> upcoming;   // YouTube songs only: a music server (Plex, Subsonic) keeps its own cache
     upcoming.reserve(all.size());
     for (const auto& id : all)
-        if (!id.empty() && !plex_track(id)) upcoming.push_back(id);
+        if (!id.empty() && !server_songs(id)) upcoming.push_back(id);
     std::lock_guard<std::mutex> lk(g_mu);
     if (source==g_pre.source) {
         if (g_pre.done) return;           // finished for this source: the usual few songs ahead
@@ -764,7 +783,7 @@ bool yt_tools_ready() { return g_ready; }
 
 bool yt_cached(const std::string& id, std::wstring& path)
 {
-    if (plex_track(id)) return plex_cached(id, path);
+    if (SongCache* songs = server_songs(id)) return songs->cached(id, path);
     if (id.empty() || g_cache.empty()) return false;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((g_cache + L"\\" + widen(id) + L".*").c_str(), &fd);
@@ -785,7 +804,7 @@ bool yt_cached(const std::string& id, std::wstring& path)
 
 bool yt_downloading(const std::string& id)
 {
-    if (plex_track(id)) return plex_downloading(id);
+    if (SongCache* songs = server_songs(id)) return songs->downloading(id);
     if (id.empty() || !g_ready) return false;
     std::lock_guard<std::mutex> lk(g_mu);
     return g_downloading == id || std::find(g_queue.begin(), g_queue.end(), id) != g_queue.end();
@@ -793,15 +812,22 @@ bool yt_downloading(const std::string& id)
 
 void yt_prefetch(const std::vector<std::string>& ids)
 {
-    std::vector<std::string> plex;
-    for (const auto& id : ids)
-        if (plex_track(id)) plex.push_back(id);
-    if (!plex.empty()) { plex_prefetch(plex); if (plex.size() == ids.size()) return; }
-    if (!g_ready) return;
+    // A music server's songs (Plex, Subsonic) go to that server's cache; the rest are YouTube's.
+    std::vector<std::pair<SongCache*, std::vector<std::string>>> servers;
+    std::vector<std::string> youtube;
+    for (const auto& id : ids) {
+        SongCache* songs = server_songs(id);
+        if (!songs) { youtube.push_back(id); continue; }
+        auto it = std::find_if(servers.begin(), servers.end(), [&](const auto& s) { return s.first == songs; });
+        if (it == servers.end()) it = servers.insert(servers.end(), {songs, {}});
+        it->second.push_back(id);
+    }
+    for (const auto& [songs, list] : servers) songs->prefetch(list);
+    if (youtube.empty() || !g_ready) return;
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_cache_mb || g_quit) return;
-    for (const auto& id : ids)
-        if (!id.empty() && !plex_track(id) && std::find(g_queue.begin(), g_queue.end(), id) == g_queue.end()) g_queue.push_back(id);
+    for (const auto& id : youtube)
+        if (!id.empty() && std::find(g_queue.begin(), g_queue.end(), id) == g_queue.end()) g_queue.push_back(id);
     while (g_queue.size() > 4) g_queue.pop_front();
     g_cv.notify_all();
 }
