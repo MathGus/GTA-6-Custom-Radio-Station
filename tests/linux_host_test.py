@@ -18,6 +18,12 @@ import talk  # noqa: E402
 import writer  # noqa: E402
 
 
+def a_line():
+    """Any recording of the pack: its first station ID."""
+    pack = lines.Pack('mathgus')
+    return pack.find(pack.lines()['station_ids'][0])
+
+
 class OnTheAir(unittest.TestCase):
     def play(self, *steps, named=False, songs=None):
         """Steps: track, position, seconds since the last one. Every song has 180 s."""
@@ -54,6 +60,37 @@ class OnTheAir(unittest.TestCase):
         self.assertEqual(self.play(*end, ('one', 177, 2), songs=songs), [])
         self.assertEqual(self.play(*end, ('one', 177, 2), ('one', 179.9, 2.9), ('two', 0, 0.03), ('two', 1, 1), songs=songs), ['introduces the song'])
 
+    def test_comments_and_introductions_take_turns(self):
+        songs = {f'{x}|a': {w: f'/nowhere/{x}-{w}.opus' for w in ('before', 'after')} for x in ('one', 'two', 'three', 'four')}
+        steps = [s for x in ('one', 'two', 'three', 'four') for s in ((x, 0.0, 0.03), (x, 1, 1), (x, 100, 50), (x, 170, 1), (x, 177, 7), (x, 179.9, 2.9))]
+        host = settings.load()['host'] | {'talk_every': 1}
+        old, settings.DEFAULTS['host'] = settings.DEFAULTS['host'], host
+        try:
+            self.assertEqual(self.play(*steps, songs=songs), ['introduces the song that is on'] + ['introduces the song', 'comments on the song'] * 2)
+        finally:
+            settings.DEFAULTS['host'] = old
+
+    def on_and_off(self, off, at=60.0):
+        """The radio goes off for some seconds, a moment into his line, and comes back at the same place."""
+        host = talk.Host(lines.Pack('mathgus'), settings.load()['host'])
+        host.named, host.check = False, 1e9
+        host.ix['songs'] = {'one|a': {'before': str(a_line())}}
+        said, real = [], host._say
+        host._say = lambda clip, why: real(clip, why) and (said.append(why) or True)
+        now = 1000.0
+        for i in range(300):
+            host.step(now + i * 0.02, ('one', 'one'), 'one', 'A', at + i * 0.02, 180.0)
+        host.hush()
+        for i in range(300):
+            host.step(now + 6 + off + i * 0.02, ('one', 'one'), 'one', 'A', at + 6 + i * 0.02, 180.0)
+        return said
+
+    def test_he_introduces_the_song_that_is_on(self):
+        on = 'introduces the song that is on'
+        self.assertEqual(self.on_and_off(5), [on])                 # a short pause is not a new visit
+        self.assertEqual(self.on_and_off(70), [on, on])            # cut at the start, the line comes back
+        self.assertEqual(self.on_and_off(5, at=160.0), [])         # too close to the end
+
     def test_he_only_says_the_name_on_the_wheel(self):
         steps = [('one', p / 2, 0.5) for p in range(1, 20)]
         self.assertEqual(self.play(*steps), [])
@@ -71,7 +108,7 @@ class OnTheAir(unittest.TestCase):
         m = talk.Mixer()
         music = np.full(48000 * 2, 0.2, '<f4').tobytes()
         self.assertEqual(m.apply(m.apply(music)), music)               # nobody talking: the sound is not touched
-        seconds = m.speak(lines.Pack('mathgus').folder / 'audio/1f007ed6f2ed91e7.opus')
+        seconds = m.speak(a_line())
         out = np.frombuffer(b''.join(m.apply(music) for _ in range(int(seconds) + 4)), '<f4').reshape(-1, 2)
         self.assertGreater(np.abs(out).max(), 0.3)
         self.assertLessEqual(np.abs(out).max(), 1.0)
@@ -83,7 +120,7 @@ class OnTheAir(unittest.TestCase):
         m = talk.Mixer()
         music = np.tile(np.float32([0.95, -0.95, 0.95, -0.95]), 48000).tobytes()
         m.apply(music)
-        m.speak(lines.Pack('mathgus').folder / 'audio/1f007ed6f2ed91e7.opus')
+        m.speak(a_line())
         self.assertLessEqual(max(np.abs(np.frombuffer(m.apply(music), '<f4')).max() for _ in range(3)), 1.0)
 
     def test_the_music_never_jumps(self):
@@ -95,7 +132,7 @@ class OnTheAir(unittest.TestCase):
             m.faded = 100 <= i < 280
             out.append(np.frombuffer(m.apply(piece), '<f4')[::2])
             if i == 280:
-                m.speak(lines.Pack('mathgus').folder / 'audio/1f007ed6f2ed91e7.opus')
+                m.speak(a_line())
                 m.voice = m.voice * 0                                  # only the music is of interest
         out = np.concatenate(out)
         self.assertLess(np.abs(np.diff(out)).max(), 0.5 / 48000 / min(talk.DOWN, talk.BACK) * 1.1)
@@ -103,7 +140,7 @@ class OnTheAir(unittest.TestCase):
 
     def test_a_song_fades_out_only_before_the_news(self):
         for news in (True, False):
-            host = talk.Host(lines.Pack('mathgus'), settings.load()['host'])
+            host = talk.Host(lines.Pack('mathgus'), settings.load()['host'] | {'talk_every': 2})
             host.named, host.changes, host.check, host.news_next = False, 0, 1e9, news
             for pos in (100.0, 178.0):
                 host.step(pos, ('one', 'one'), 'one', 'A', pos, 180.0)
@@ -271,7 +308,9 @@ class Lines(unittest.TestCase):
         p = lines.Pack('mathgus')
         self.assertTrue(p.add('songs', {'after': 'One.'}, 'a|b'))
         self.assertFalse(p.add('songs', {'after': 'Two.'}, 'a|b'))
-        self.assertEqual(p.lines()['songs']['a|b']['after'], 'One.')
+        self.assertEqual(list(p.unintroduced()), ['a|b'])
+        self.assertTrue(p.add('songs', {'before': 'Three.'}, 'a|b'))
+        self.assertEqual(p.lines()['songs']['a|b'], {'after': 'One.', 'before': 'Three.'})
         (p.mine / 'heard.jsonl').write_text('{"title": "A", "artist": "B"}\n{"title": "C", "artist": "D"}\n{"tit')
         self.assertEqual(list(p.unheard()), ['c|d'])
         (p.mine / 'lines.json').unlink()

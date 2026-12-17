@@ -1,4 +1,4 @@
-"""Writes and records the host's line for the songs that play without one.
+"""Writes and records the host's lines for the songs that play without them: one for after the song, one to introduce it.
 
 bridge.py --host opens it when an AI is chosen in config.toml, and closes it at the end. A new song is noted after 12 s
 (talk.py). Here it becomes a text, asked of that AI, and a recording, made on this computer without internet. Normally
@@ -28,13 +28,13 @@ import settings
 
 ATTEMPTS = 3
 
-RULES = '''You write short spoken lines for a private, fictional radio host inside a video game. For the song the user names, write ONE line, said right AFTER the song ends.
+RULES = '''You write short spoken lines for a private, fictional radio host inside a video game. For the song the user names, write ONE line, %s.
 
 %s
 
 RULES
 1. The joke must come from THIS song: its title, what the title means, or the artist's name. If the line would still work with another song's name swapped in, rewrite it.
-2. One idea, one punchline, punchline last. 10 to 32 words, short sentences. Start by naming the song or the artist.
+2. One idea, one punchline, punchline last. 10 to 32 words, short sentences. %s
 3. Never invent facts about an artist (no biography, awards, relationships, quotes, or origins you are not sure of). Invent only things about the host, the city and the listener. Do not mock the artist's looks, body, health, sexuality, accent or private life. Do not quote lyrics.
 4. Plain spoken English for a text-to-speech voice: plain ASCII letters, no emojis, no digits, no all-caps words, no abbreviations. Stage tags allowed, at most two per line, exactly one of: [chuckle] [sigh] [sarcastic] [whispering].
 5. Any non-English title, stylized spelling, or name an American would misread goes between curly braces, spelled phonetically for an American reader, as in {Kah dah Ah see den chee}. For a title in another language, give the phonetic title and then its correct meaning in English, because the meaning is usually where the joke is. If you are not sure how a name sounds, leave it out.
@@ -84,21 +84,27 @@ def flaw(t):
         return 'it talks about the instructions instead of the song'
 
 
-def instructions(pack):
+WHEN = {'after': ('said right AFTER the song ends', 'Start by naming the song or the artist.'),
+        'before': ('said over the FIRST seconds of the song, or when the listener gets in the car in the middle of it',
+                   'Start with "This is" and the song or the artist, in the present: the song is playing.')}
+
+
+def instructions(pack, when='after'):
     """The pack's persona, the rules and, once the player has some, lines of the same host to match."""
     if not pack.persona.strip() or 'THE HOST: (' in pack.persona:
         raise settings.ConfigError(f'describe your host in {pack.folder / "persona.md"} first: it is what the AI reads to write the jokes')
-    own = [m['after'] for m in pack.lines()['songs'].values() if m.get('after')]
+    own = [m[when] for m in pack.lines()['songs'].values() if m.get(when)]
     sample = random.sample(own, min(60, len(own)))
     more = '\nMORE LINES THE HOST ALREADY SAYS (match this level; do not reuse these jokes):\n' + '\n'.join('- ' + x for x in sample) + '\n' if sample else ''
-    return RULES % (pack.persona.strip(), more)
+    said, start = WHEN[when]
+    return RULES % (said, pack.persona.strip(), start, more)
 
 
-def write(cfg, pack, title, artist, refused=()):
+def write(cfg, pack, title, artist, refused=(), when='after'):
     request = {'title': title[:150], 'artist': artist[:150]}
     if refused:
         request['rejected_lines'] = [{'line': t, 'problem': p} for t, p in refused]
-    return ai.ask(cfg['ai'], instructions(pack), json.dumps(request, ensure_ascii=False))
+    return ai.ask(cfg['ai'], instructions(pack, when), json.dumps(request, ensure_ascii=False))
 
 
 class Writer:
@@ -114,7 +120,10 @@ class Writer:
         return self.cfg['jokes']['when'] != 'live' and self.game is not None and self.game.open()
 
     def pending(self):
-        return [(k, m) for k, m in self.pack.unheard().items() if k not in self.state['given_up']]
+        """The introductions come last: the list is worked through from its end."""
+        every, gone = self.pack.lines(), self.state['given_up']
+        return ([(k, m, 'before') for k, m in self.pack.unintroduced(every).items() if k + '|before' not in gone]
+                + [(k, m, 'after') for k, m in self.pack.unheard(every).items() if k not in gone])
 
     def count(self):
         today = time.strftime('%Y-%m-%d')
@@ -125,18 +134,18 @@ class Writer:
         self.state['requests'] += 1
         lines.write_json(self.file, self.state)
 
-    def attend(self, key, m):
+    def attend(self, key, m, when='after'):
         """One song: text, check, recording and index."""
         refused, t0 = [], time.time()
         while len(refused) < ATTEMPTS:
             self.count()
-            text = write(self.cfg, self.pack, m['title'], m['artist'], refused)
+            text = write(self.cfg, self.pack, m['title'], m['artist'], refused, when)
             problem = flaw(text)
             if not problem:
                 written = time.time() - t0
                 r = lines.record(self.pack, [text], seeds=3, hold=self.hold)[0]
                 if r['ok']:
-                    self.pack.add('songs', {'after': text, 'written': self.state['day']}, key)
+                    self.pack.add('songs', {when: text, 'written': self.state['day']}, key)
                     self.pack.index()
                     say(f'ready in {time.time() - t0:.0f} s (text in {written:.0f}): {key}: {text}')
                     return True
@@ -144,7 +153,7 @@ class Writer:
                            'or put an unusual name between curly braces with its phonetic spelling')
             say(f'refused: {key}: {text!r}: {problem}')
             refused.append((text, problem))
-        self.state['given_up'][key] = self.state['day']
+        self.state['given_up'][key if when == 'after' else key + '|before'] = self.state['day']
         lines.write_json(self.file, self.state)
         say(f'gave up on {key}: it keeps the general lines')
         return False

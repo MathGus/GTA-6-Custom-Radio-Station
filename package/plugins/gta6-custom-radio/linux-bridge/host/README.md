@@ -42,7 +42,7 @@ file he uses these values:
 | Field | What it does |
 | --- | --- |
 | `[host] pack` | the station: its name, voice and lines (`mathgus`) |
-| `[host] talk_every` | he speaks every N song changes (2) |
+| `[host] talk_every` | he speaks every N song changes (1) |
 | `[host] general_every` | one in every N lines is a general one (4) |
 | `[host] station_id_minutes` | minutes between station IDs (30) |
 | `[host] news_minutes` | minutes of music between searches for the game's news (10). Not every search finds one, see [The news](#the-news). 0 turns them off |
@@ -54,12 +54,13 @@ Close the bridge and open it again after a change.
 
 ## Jokes about your own songs
 
-While you play, every song that goes past 12 seconds without a joke of its own is written down in a file on your computer.
-With `provider = "none"`, that list just waits there. With an AI chosen, the rest is automatic:
+While you play, every song that goes past 12 seconds without jokes of its own is written down in a file on your computer.
+It gets two lines: one to introduce it and one for after it. With `provider = "none"`, that list just waits there. With an AI
+chosen, the rest is automatic:
 
 1. The game closes. Leave the bridge open.
 2. The AI gets the title and the artist of each new song, the description of the host and some lines he already says. It
-   answers with one line.
+   answers with one line, and is asked twice for each song.
 3. Your computer records that line with the host's voice, without internet, and transcribes it back. If the words don't
    match, it tries again, and after three texts it gives up on that song.
 4. The next time that song plays, he has something to say about it. Ctrl+C in the terminal stops everything, and the songs
@@ -81,10 +82,10 @@ python3 host/host.py write --text-only "Africa" "TOTO"      # shows one joke, to
 | `claude-cli` | [Claude Code](https://code.claude.com/docs), signed in with your plan | yes |
 | `codex-cli` | [Codex](https://developers.openai.com/codex), with the login it already has | yes |
 
-- **Cost.** With an API key, about 1 to 2 US cents per joke in December 2026, with the models used by default. The two
-  `-cli` ones count towards the limits of your plan: read its terms first.
+- **Cost.** With an API key, about 1 to 2 US cents per joke in December 2026, two jokes per song, with the models used by default.
+  The two `-cli` ones count towards the limits of your plan: read its terms first.
 - **What is sent.** Only what step 2 says, and nothing at all with `none`. The key stays in `config.toml`, readable only by you.
-- **Recording is heavy.** About 30 seconds per song, on 8 processor threads. That is why it waits for the game to close. With
+- **Recording is heavy.** About 25 seconds per line, on 8 processor threads. That is why it waits for the game to close. With
   `live` my frame rate went from 45 to 32 while it recorded.
 
 ## Your own station
@@ -147,6 +148,10 @@ Spotify --> bridge.py --> talk.py lays the voice over the music --> sound.bin --
 | `host.py` | the commands above |
 | `settings.py` | `config.toml`, and where things live |
 
+Once most of your songs have an introduction, he takes turns: he comments on a song as it ends and, at the next change, introduces
+the one that starts. He also introduces the song that is on when you come back to the car after a minute or more. A line that was
+cut in its first half, because the radio went off, can come back later.
+
 He never speaks outside the game and only holds Spotify while a bulletin plays. Skipping songs does not make him talk, the same line
 does not come back for 6 hours, and he stays quiet while Spotify's own DJ is on. He tells the mod when he is speaking, so
 that it doesn't touch the hidden song under Custom in the middle of a sentence.
@@ -163,9 +168,10 @@ Now, when it is time, the song fades out a few seconds before its end and the br
 and runs quickly and unheard through Custom's schedule until a bulletin comes up. It plays with its own sound while Spotify
 is held, then the host says something about it and the next song starts.
 
-- The mod gives up after 1.5 seconds. In my tests 19 searches in 164 found a bulletin, so with the default of one every 10 minutes
-  expect one in an hour or more of music. A lower `news_minutes` brings them sooner, and each search that finds none costs
-  4 to 5 seconds of silence between two songs.
+- The mod gives up after 1.5 seconds. With 1.9.1 the 7 searches of my tests found a bulletin, in 0.3 to 0.4 seconds each;
+  with 1.9.0 it was 19 in 164. A search that finds none costs 4 to 5 seconds of silence between two songs.
+- With `long_show=1` the hidden song is the long show, and the search passes over it: it is an item of 83 minutes,
+  not a bulletin.
 - A bulletin is an item of 40 to 120 seconds that is neither a song of the catalogue nor in `src/known_items.inc`, the adverts
   and talk of that length that I noted down. An advert missing from that list could be taken for news.
 

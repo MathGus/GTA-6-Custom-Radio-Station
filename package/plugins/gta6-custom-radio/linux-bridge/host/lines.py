@@ -90,9 +90,10 @@ class Pack:
                     return False
                 d[kind].append(value)
             else:
-                if key in d.setdefault(kind, {}):
+                has = d.setdefault(kind, {}).setdefault(key, {})
+                if not any(w in value and w not in has for w in ('after', 'before')):
                     return False
-                d[kind][key] = value
+                d[kind][key] = value | has
             write_json(f, d)
         return True
 
@@ -112,6 +113,10 @@ class Pack:
                 songs.pop(k, None)
                 songs[k] = m
         return songs
+
+    def unintroduced(self, lines=None):
+        """Songs with a line for after they play and none for before."""
+        return {k: dict(zip(('title', 'artist'), k.split('|', 1))) for k, m in (lines or self.lines())['songs'].items() if not m.get('before')}
 
     def index(self):
         """What he may say right now: full paths of the recordings that exist."""

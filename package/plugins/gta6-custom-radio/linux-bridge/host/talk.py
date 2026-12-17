@@ -120,12 +120,14 @@ class Ending:
 class Host:
     """Decides when the host speaks and what he says. He only knows the song that is playing, so the order never matters."""
     BEFORE_END, REST, NO_DJ = 5.0, 6 * 3600, 8      # seconds before the end; seconds before the same line again; songs
+    AWAY, GAP = 60, 90                              # off for this long, the radio is being turned on again; seconds between his lines then
 
     def __init__(self, pack, options):
         self.pack, self.every = pack, options['talk_every']
         self.general_every, self.id_every = options['general_every'], options['station_id_minutes'] * 60
         self.ix, self.seen, self.check, self.noted = {}, 0, 0.0, set()
-        self.introductions = False                            # there are lines that can only be said once the next song is known
+        self.introductions = False                            # most songs have a line for before they play
+        self.introduce = True                                 # the next change is for introducing a song, not for commenting on the last one
         pack.index()
         self.reload()
         if not any(self.ix.values()):
@@ -144,6 +146,8 @@ class Host:
         self.voiced = -1e9
         self.ending = Ending()
         self.spoke = self.logged = self.opening = False
+        self.introducing = False                              # this song starts with its introduction, over the music
+        self.off_at, self.tuned, self.talked, self.undo = -1e9, None, -1e9, None
         self.late, self.dj, self.news = None, 0, False
         self.news_next = self.searching = False               # the game's news is asked for when this song ends; it is being looked for
         self.news_every, self.station = options['news_minutes'] * 60, ''
@@ -158,7 +162,8 @@ class Host:
             if self.seen:
                 say(f"{len(ix['songs'])} songs with a line of their own")
             self.ix, self.seen = ix, seen
-            self.introductions = any('before' in a for k in lines.PAIRS for a in ix[k].values())
+            every = [a for k in lines.PAIRS for a in ix[k].values()]
+            self.introductions = sum('before' in a for a in every) * 2 > len(every)
 
     def look_at_the_wheel(self, folder):
         """The station IDs say a name: they are only for a radio that has it. Called every time the game opens."""
@@ -202,6 +207,8 @@ class Host:
             say(e)
             return False
         say(f'{why}, {s:.1f} s ({Path(clip).stem[:8]})')
+        self.undo = clip, self.said.get(clip), self.changes, self.introduce, self.due_id, self.since_id
+        self.talked = self.last
         self.said[clip] = time.time()
         lines.write_json(self.pack.mine / 'said.json', self.said)
         return True
@@ -214,8 +221,16 @@ class Host:
 
     def hush(self):
         if self.mixer.voice is not None:
-            say('quiet, the radio stopped')
+            unheard = self.undo and self.mixer.pos < 0.6 * len(self.mixer.voice)
+            say('quiet, the radio stopped' + ('; that line can come back' if unheard else ''))
+            if unheard:
+                clip, at, self.changes, self.introduce, self.due_id, self.since_id = self.undo
+                self.said[clip], self.spoke, self.talked = at or 0, False, -1e9
+                lines.write_json(self.pack.mine / 'said.json', self.said)
         self.mixer.hush()
+        self.undo = None
+        if self.last:
+            self.off_at = self.last
         self.last = 0.0
 
     def close(self):
@@ -224,6 +239,9 @@ class Host:
 
     def _id_due(self):
         return bool(self.named and self.id_every and self.since_id > self.id_every and (self.changes or self.every == 1))
+
+    def _introduces(self):
+        return self.introductions and self.introduce
 
     def left(self, pos, length):
         """Seconds until the next song comes in."""
@@ -234,15 +252,15 @@ class Host:
         the first song fades out, and the next one only comes up after he has spoken. With crossfade there is no gap to cover:
         he comes in with the next song."""
         left = self.left(pos, length)
-        turn = self._id_due() or not self.spoke and self.changes + 1 >= self.every
-        across = turn and not self.introductions and not self.ending.early
+        turn = self._id_due() or not self.spoke and self.changes + 1 >= self.every and not self._introduces()
+        across = turn and not self.ending.early
         # With no news, he still has time to cover the change: it is looked for before his turn.
         search = FADE + SEARCH + (ACROSS if across else 0)
         ending = length > 40 and not repeating and (self.news_next and left < search
                                                     or left < FADE + 0.4 and turn and not self.ending.early)
         # Once down, down until the change. Spotify announces it 1 s or so before the next song is heard.
         ending = ending or self.mixer.faded and (pos < 1.2 or self.heard > 1 and self.ending.ended(now))
-        starting = pos < 2 and (self.news or self.opening or self._id_due())
+        starting = pos < 2 and (self.news or self.opening and not self.introducing or self._id_due())
         self.mixer.faded = bool(not self.dj and self.mixer.voice is None and (ending or starting or self.searching))
 
     def step(self, now, track, title, artist, pos, length, repeating=False):
@@ -261,6 +279,8 @@ class Host:
                 self.mixer.hush()
             self.dj = self.NO_DJ
             return
+        if not self.last and now - self.off_at > self.AWAY:
+            self.tuned = now
         passed = min(now - self.last, 0.5) if self.last else 0
         self.heard += passed
         self.since_id += passed
@@ -277,6 +297,9 @@ class Host:
                 self.changes, old = self.every - 1, None
             self.changes += bool(old and counts and not spoke)
             self.opening = bool(old) and ended and not spoke and self.changes >= self.every
+            self.introducing = self.opening and self._introduces()
+            if passed:
+                self.tuned = None
             # If the song ended early (crossfade, cut), the comment on it still fits at the start of the next.
             self.late = self._own(old, 'after') if self.opening else None
         elif not self.dj and self.mixer.voice is None and not self.searching:
@@ -287,29 +310,33 @@ class Host:
                     self.changes = 0
             elif self.opening and 0.2 < pos < 12:
                 a = self._own(self.now, 'before')
-                if self._say(*self._choose(a or self.late, 'introduces the song' if a else 'comments on the last song')):
-                    self.changes = 0
+                if self._say(*((a, 'introduces the song') if a else self._choose(self.late, 'comments on the last song'))):
+                    self.changes, self.introduce = 0, not a
                 self.opening = False
             elif self.named and (self.due_id and self.heard > 2.5 and 2 < pos < length - 30
                                  or self._id_due() and 0.2 < pos < 12):
-                self.due_id, self.since_id = False, 0.0       # the next ones come at the start of a song that had no line
                 self._say(self._any('station_ids'), 'station ID')
+                self.due_id, self.since_id, self.tuned = False, 0.0, None      # the next ones come at the start of a song that had no line
+            elif self.tuned and now - self.tuned > 2.5 and 2 < pos < length - 30:     # in the car again, in the middle of a song
+                self.tuned, own = None, self._own(self.now, 'before')
+                if own and now - self.talked > self.GAP:
+                    self._say(own, 'introduces the song that is on')
             elif not self.spoke and not repeating and length > 40 and self.heard > 1 and 0 < self.left(pos, length) < 20 \
                     and not self.news_next:
                 left = self.left(pos, length)
-                turn, quiet = self.changes + 1 >= self.every, self.mixer.silent()
+                turn, quiet = self.changes + 1 >= self.every and not self._introduces(), self.mixer.silent()
                 own = self._own(self.now, 'after') if turn else None
                 if own:
                     if left < self.BEFORE_END or quiet:
                         self.spoke = self._say(*self._choose(own, 'comments on the song'))
-                elif (left < ACROSS + WAIT or quiet) and not self.introductions and not self.ending.early:
+                elif (left < ACROSS + WAIT or quiet) and not self.ending.early:
                     if self._id_due():
-                        self.since_id = 0.0
                         self.spoke = self._say(self._any('station_ids'), 'station ID')
+                        self.since_id = 0.0
                     elif turn:
                         self.spoke = self._say(*self._choose(None, ''))
                 if self.spoke:
-                    self.changes = 0
+                    self.changes, self.introduce = 0, True
         self._fade(now, pos, length, repeating)
         self.ending.step(now, pos, length)
         if not self.logged and self.heard > 12:

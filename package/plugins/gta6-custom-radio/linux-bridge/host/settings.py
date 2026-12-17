@@ -21,7 +21,7 @@ MODELS = DATA / 'models'
 VENV = DATA / 'venv'
 
 DEFAULTS = {
-    'host': {'pack': 'mathgus', 'talk_every': 2, 'general_every': 4, 'station_id_minutes': 30, 'news_minutes': 10},
+    'host': {'pack': 'mathgus', 'talk_every': 1, 'general_every': 4, 'station_id_minutes': 30, 'news_minutes': 10},
     'jokes': {'when': 'after', 'per_day': 60},
     'ai': {'provider': 'none', 'model': '', 'api_key': ''},
 }
